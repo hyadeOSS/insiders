@@ -175,6 +175,70 @@ ipcMain.handle('hyadeos:capture-rect', async (event, rect) => {
     return { data: image.toJPEG(92), width: size.width, height: size.height, rect: { x, y, width, height } };
 });
 
+// ACode's debugger: the DevTools protocol on one ACode preview <webview> (lib/acode-debug-guard.js
+// says which pages and which methods). Only the desktop page may ask; the paused preview is its
+// own renderer process, so the desktop and ACode stay responsive while it waits.
+const acodeDebugGuard = require('./lib/acode-debug-guard');
+const acodeDebugAttached = new Set();
+const acodeDebugWired = new WeakSet();
+function acodeDebugTarget(event, id) {
+    if (!isTrustedRendererEvent(event)) throw new Error('debug request rejected for an untrusted renderer');
+    const { webContents } = require('electron');
+    const contents = Number.isInteger(id) ? webContents.fromId(id) : null;
+    if (!contents || contents.isDestroyed()) throw new Error('the preview is gone');
+    if (!acodeDebugGuard.isDebuggablePreview({ type: contents.getType(), url: contents.getURL() }, PORT)) throw new Error('not an ACode preview');
+    return contents;
+}
+ipcMain.handle('hyadeos:acode-debug-attach', (event, id) => {
+    const contents = acodeDebugTarget(event, id);
+    if (acodeDebugAttached.has(id)) return true;
+    contents.debugger.attach('1.3');
+    acodeDebugAttached.add(id);
+    // A closed preview keeps its webview (and id) for the next run: its listeners go on once only.
+    if (!acodeDebugWired.has(contents)) {
+        acodeDebugWired.add(contents);
+        const send = (channel, payload) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload); };
+        contents.debugger.on('message', (_e, method, params) => { if (acodeDebugAttached.has(id)) send('acode:debug-event', { id, method, params }); });
+        contents.debugger.on('detach', (_e, reason) => { acodeDebugAttached.delete(id); send('acode:debug-detached', { id, reason: String(reason || '') }); });
+        contents.once('destroyed', () => { if (acodeDebugAttached.delete(id)) send('acode:debug-detached', { id, reason: 'destroyed' }); });
+    }
+    return true;
+});
+ipcMain.handle('hyadeos:acode-debug-send', (event, id, method, params) => {
+    const contents = acodeDebugTarget(event, id);
+    if (!acodeDebugGuard.isAllowedMethod(method)) throw new Error(`${method} is not allowed`);
+    if (!acodeDebugAttached.has(id)) throw new Error('not attached');
+    return contents.debugger.sendCommand(method, params && typeof params === 'object' ? params : {});
+});
+ipcMain.handle('hyadeos:acode-debug-detach', (event, id) => {
+    if (!isTrustedRendererEvent(event)) throw new Error('debug request rejected for an untrusted renderer');
+    const { webContents } = require('electron');
+    const contents = Number.isInteger(id) ? webContents.fromId(id) : null;
+    acodeDebugAttached.delete(id);
+    try { if (contents && !contents.isDestroyed() && contents.debugger.isAttached()) contents.debugger.detach(); } catch {}
+    return true;
+});
+
+// Browser favicons: fetched once through the Browser's own session (its cookies, its proxy) and handed
+// back as a small data: URL, so the sidebar shows them at once, offline, and whatever the site's scheme.
+const FAVICON_MAX_BYTES = 200 * 1024;
+ipcMain.handle('hyadeos:browser-favicon', async (event, url) => {
+    if (!isTrustedRendererEvent(event)) throw new Error('favicon request rejected for an untrusted renderer');
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || url.length > 2048) return null;
+    try {
+        const response = await browserExtensions.browserSession().fetch(url, { signal: AbortSignal.timeout(6000), redirect: 'follow' });
+        if (!response.ok) return null;
+        const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const isIcon = type.startsWith('image/') || /\.ico(\?|$)/i.test(url);
+        if (!isIcon) return null; // (SVG is fine: shown in an <img>, where scripts never run)
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (!bytes.length || bytes.length > FAVICON_MAX_BYTES) return null;
+        return `data:${type.startsWith('image/') ? type : 'image/x-icon'};base64,${bytes.toString('base64')}`;
+    } catch {
+        return null;
+    }
+});
+
 ipcMain.handle('hyadeos:clear-browser-data', async (event) => {
     if (!isTrustedRendererEvent(event)) throw new Error('clear request rejected for an untrusted renderer');
     // Browser tabs live in their own session; extensions keep their own storage.
@@ -801,9 +865,11 @@ app.on('web-contents-created', (_event, contents) => {
     // shortcuts are intercepted here and forwarded to it.
     if (isWebview) {
         contents.on('before-input-event', switcherInput);
-        contents.on('dom-ready', () => contents.executeJavaScript(WEBVIEW_MOUSE_NAV).catch(() => {}));
+        // ACode previews are apps, not Browser tabs: no Browser mouse buttons or shortcuts there.
+        const isACodePreview = () => !!acodeDebugGuard.previewUrl(contents.getURL(), PORT);
+        contents.on('dom-ready', () => { if (!isACodePreview()) contents.executeJavaScript(WEBVIEW_MOUSE_NAV).catch(() => {}); });
         contents.on('before-input-event', (event, input) => {
-            if (input.type !== 'keyDown') return;
+            if (input.type !== 'keyDown' || isACodePreview()) return;
             const shortcut = browserShortcutFor(input);
             if (!shortcut || !mainWindow || mainWindow.isDestroyed()) return;
             event.preventDefault();

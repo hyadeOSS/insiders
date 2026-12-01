@@ -95,12 +95,17 @@ const BS = window.BrowserSidebarState;
 const BROWSER_STATE_KEY = (window.hyadeOSUserKey || (k => k))('browserSidebar');
 const readBrowserStorage = key => { try { return localStorage.getItem(key); } catch (e) { return null; } };
 let browserState = BS.load(readBrowserStorage(BROWSER_STATE_KEY), readBrowserStorage('browserTheme'));
-let browserSaveTimer = null, browserRenderQueued = false, browserDragId = null, browserSuppressNewTab = false;
+let browserSaveTimer = null, browserRenderQueued = false, browserDragId = null, browserSuppressNewTab = false, browserLastSaved = null;
 const browserLastActive = new Map(); // spaceId -> itemId, reopened when switching back
 
 function saveBrowserState(now = false) {
   clearTimeout(browserSaveTimer);
-  const write = () => { try { localStorage.setItem(BROWSER_STATE_KEY, BS.serialize(browserState)); } catch (e) {} };
+  // Skips the write when nothing changed since the last one (page events ask often).
+  const write = () => {
+    const json = BS.serialize(browserState);
+    if (json === browserLastSaved) return;
+    try { localStorage.setItem(BROWSER_STATE_KEY, json); browserLastSaved = json; } catch (e) {}
+  };
   if (now) write(); else browserSaveTimer = setTimeout(write, 500);
 }
 const browserTabForItem = itemId => browserTabs.find(tab => tab.itemId === itemId) || null;
@@ -125,49 +130,88 @@ function browserFaviconEl(src, size) {
   return img;
 }
 
-function browserRowEl(item, section, activeItemId) {
-  const live = browserTabForItem(item.id);
+// Rows are made once per item and section, then updated in place (only what changed touches the DOM):
+// page events (loading, title, icon) used to rebuild every row of the sidebar each time.
+const browserRowCache = new Map(); // `${section}:${itemId}` -> element
+
+function browserRowEl(item, section) {
   const row = document.createElement('div');
-  row.className = 'bsb-row' + (item.id === activeItemId ? ' active' : '');
+  row.className = 'bsb-row';
   row.setAttribute('role', 'listitem');
   row.tabIndex = 0;
   row.draggable = true;
   row.dataset.itemId = item.id;
   row.dataset.section = section;
-  const title = browserItemTitle(item);
-  row.title = title;
   const icon = document.createElement('span');
-  icon.className = 'bsb-row-icon' + (live?.loading ? ' loading' : '');
-  icon.append(browserFaviconEl(item.favicon, 16));
+  icon.className = 'bsb-row-icon';
   const label = document.createElement('span');
   label.className = 'bsb-row-title';
-  label.textContent = title;
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'bsb-row-close material-symbols-outlined';
   close.textContent = 'close';
-  close.setAttribute('aria-label', hyadeOSI18n.t("desktop.browser.close-tab", "Close {title}", { title }));
   close.addEventListener('click', event => { event.stopPropagation(); closeBrowserItem(item.id); });
   row.append(icon, label, close);
+  row._parts = { icon, label, close };
   wireBrowserItemEl(row, item.id);
   return row;
 }
 
-function browserFavEl(item, index, activeItemId) {
-  const live = browserTabForItem(item.id);
+function browserFavEl(item) {
   const tile = document.createElement('button');
   tile.type = 'button';
-  tile.className = 'bsb-fav' + (item.id === activeItemId ? ' active' : '') + (live?.loading ? ' loading' : '');
+  tile.className = 'bsb-fav';
   tile.setAttribute('role', 'listitem');
   tile.draggable = true;
   tile.dataset.itemId = item.id;
   tile.dataset.section = 'favorites';
-  const title = browserItemTitle(item);
-  tile.title = index < 9 ? `${title} (Ctrl+${index + 1})` : title;
-  tile.setAttribute('aria-label', title);
-  tile.append(browserFaviconEl(item.favicon, 20));
+  tile._parts = { icon: tile };
   wireBrowserItemEl(tile, item.id);
   return tile;
+}
+
+// Brings one row (or favorite tile) up to date with its item and live tab.
+function updateBrowserRowEl(el, item, { activeItemId, index }) {
+  const live = browserTabForItem(item.id);
+  const title = browserItemTitle(item);
+  const isFav = el.dataset.section === 'favorites';
+  el.classList.toggle('active', item.id === activeItemId);
+  el.classList.toggle('loading', !!(isFav && live?.loading));
+  el.classList.toggle('sleeping', browserSleptIds.has(item.id) && !live);
+  const tip = isFav && index < 9 ? `${title} (Ctrl+${index + 1})` : title;
+  if (el.title !== tip) el.title = tip;
+  if (isFav) { if (el.getAttribute('aria-label') !== title) el.setAttribute('aria-label', title); }
+  else {
+    const { icon, label, close } = el._parts;
+    if (label.textContent !== title) {
+      label.textContent = title;
+      close.setAttribute('aria-label', hyadeOSI18n.t("desktop.browser.close-tab", "Close {title}", { title }));
+    }
+    icon.classList.toggle('loading', !!live?.loading);
+  }
+  const iconHost = isFav ? el : el._parts.icon;
+  if (el._favicon !== (item.favicon || null)) {
+    el._favicon = item.favicon || null;
+    iconHost.replaceChildren(browserFaviconEl(item.favicon, isFav ? 20 : 16));
+  }
+}
+
+// Makes `container` show exactly `items` in order, reusing cached rows.
+function reconcileBrowserRows(container, items, section, make, ctx) {
+  const wanted = items.map((item, index) => {
+    const key = `${section}:${item.id}`;
+    let el = browserRowCache.get(key);
+    if (!el) { el = make(item, section); browserRowCache.set(key, el); }
+    updateBrowserRowEl(el, item, { ...ctx, index });
+    return el;
+  });
+  const keep = new Set(wanted);
+  [...container.children].forEach(child => {
+    if (keep.has(child)) return;
+    child.remove();
+    browserRowCache.delete(`${child.dataset.section}:${child.dataset.itemId}`);
+  });
+  wanted.forEach((el, i) => { if (container.children[i] !== el) container.insertBefore(el, container.children[i] || null); });
 }
 
 function wireBrowserItemEl(el, itemId) {
@@ -206,32 +250,65 @@ function renderBrowserSidebar() {
   const popup = document.getElementById('popup2');
   const space = BS.currentSpace(browserState);
   popup.style.setProperty('--bs-tint', space.color);
+  popup.style.setProperty('--bs-tint2', space.color2 || space.color);
   popup.style.setProperty('--bs-w', browserState.sidebarWidth + 'px');
   browserEl('browserSpaceName').textContent = space.name;
   tintBrowserHomes();
-  const activeItemId = getActiveBrowserTab()?.itemId;
-  browserEl('browserFavs').replaceChildren(...browserState.favorites.map((item, i) => browserFavEl(item, i, activeItemId)));
-  browserEl('browserPinned').replaceChildren(...space.pinned.map(item => browserRowEl(item, 'pinned', activeItemId)));
-  browserEl('browserToday').replaceChildren(...space.today.map(item => browserRowEl(item, 'today', activeItemId)));
+  const ctx = { activeItemId: getActiveBrowserTab()?.itemId };
+  reconcileBrowserRows(browserEl('browserFavs'), browserState.favorites, 'favorites', browserFavEl, ctx);
+  reconcileBrowserRows(browserEl('browserPinned'), space.pinned, 'pinned', browserRowEl, ctx);
+  reconcileBrowserRows(browserEl('browserToday'), space.today, 'today', browserRowEl, ctx);
+  const activeItemId = ctx.activeItemId;
   browserEl('browserClearToday').parentElement.classList.toggle('empty', !space.today.length);
   popup.querySelector(`[data-item-id="${CSS.escape(activeItemId || '')}"]`)?.scrollIntoView({ block: 'nearest' });
 }
 
 function applyBrowserLayout() {
   const popup = document.getElementById('popup2');
+  applyBrowserPrefs();
   popup.classList.toggle('bsb-collapsed', browserState.collapsed);
   if (!browserState.collapsed) popup.classList.remove('bsb-peek');
   renderBrowserSidebar();
 }
 
-// The new-tab page glows in the current space's color. It runs in the browser's own session,
-// so it can't read the desktop's settings: the color is set on it once it has loaded.
-function tintBrowserHome(tab) {
-  if (!tab.ready || tab.url !== BROWSER_HOME) return;
-  const color = BS.currentSpace(browserState).color; // always #rrggbb (checked by the state module)
-  tab.view.executeJavaScript(`document.documentElement.style.setProperty('--tint', '${color}')`).catch(() => {});
+// The new-tab page (browser-home.html) runs in the browser's own session, so it can't read the desktop's
+// settings: it is handed the space's colours, open tabs, favorites, start-page prefs and search engine
+// once it has loaded, and again whenever they change (only when they did: renders are frequent).
+function browserHomeData(tab) {
+  const space = BS.currentSpace(browserState);
+  // Only icons already turned into small data: URLs travel (see resolveBrowserFavicon).
+  const entry = item => ({ id: item.id, title: browserItemTitle(item), url: item.url,
+    favicon: /^data:image\//i.test(item.favicon || '') ? item.favicon : null });
+  const real = item => item.id !== tab.itemId && item.url !== BS.NEW_TAB;
+  const { homeClock, homeShortcuts, homeCredit } = browserState.prefs;
+  return {
+    tabs: [...space.pinned, ...space.today].filter(real).map(entry),
+    favorites: browserState.favorites.filter(real).map(entry),
+    prefs: { homeClock, homeShortcuts, homeCredit },
+    tint: space.color, tint2: space.color2 || space.color,
+    engine: BROWSER_ENGINES[getBrowserEngineId()],
+    name: browserProfile?.name || '',
+  };
 }
-const tintBrowserHomes = () => browserTabs.forEach(tintBrowserHome);
+function feedBrowserHome(tab) {
+  if (!tab.ready || tab.url !== BROWSER_HOME) return;
+  const json = JSON.stringify(browserHomeData(tab));
+  if (json === tab.homeFed) return;
+  tab.homeFed = json;
+  tab.view.executeJavaScript(`window.__hyadeHome = ${json}; dispatchEvent(new Event('hyadehome'));`).catch(() => {});
+}
+const tintBrowserHomes = () => browserTabs.forEach(feedBrowserHome);
+
+// The new-tab page asks to switch to one of the listed tabs by logging "hyade:switch:<id>"
+// (a page can't reach the desktop any other way). Only our own new-tab page is listened to, and only
+// ids that exist; the new tab it came from was just a launcher, so it closes.
+function handleBrowserHomeMessage(tab, message) {
+  const match = /^hyade:switch:([\w-]{1,64})$/.exec(message || '');
+  if (!match || tab.url !== BROWSER_HOME || match[1] === tab.itemId) return;
+  if (!BS.findItem(browserState, match[1])) return;
+  openBrowserItem(match[1]);
+  if (BS.findItem(browserState, tab.itemId)?.section === 'today') closeBrowserTab(tab.id);
+}
 
 function toggleBrowserSidebar(force) {
   browserState.collapsed = typeof force === 'boolean' ? force : !browserState.collapsed;
@@ -243,6 +320,7 @@ function showBrowserEmpty() {
   activeBrowserTabId = null;
   browserTabs.forEach(tab => { tab.view.hidden = true; tab.errorEl.hidden = true; });
   browserEl('browserEmpty').hidden = false;
+  browserEl('browserEmptyName').textContent = BS.currentSpace(browserState).name;
   closeBrowserFind();
   browserEndUrlEditing();
   updateBrowserToolbar();
@@ -285,6 +363,7 @@ function cycleBrowserTab(step) {
 // --- Right-click menu on a tab or favorite ---
 function hideBrowserPopovers() {
   browserEl('browserRowMenu').hidden = true;
+  browserEl('browserProfileMenu').hidden = true;
   browserEl('browserSpaceMenu').hidden = true;
 }
 
@@ -355,22 +434,20 @@ function showBrowserSpaceMenu() {
   const menu = browserEl('browserSpaceMenu');
   if (!menu.hidden) { menu.hidden = true; return; }
   const current = BS.currentSpace(browserState);
-  const swatches = BROWSER_THEMES.filter(([id]) => id.startsWith('#')).map(([id]) =>
-    `<button type="button" class="browser-theme${id === current.color ? ' on' : ''}" data-color="${id}" style="--sw:${id}" title="${id}"></button>`).join('') +
-    `<button type="button" class="browser-theme browser-theme-custom${BROWSER_THEMES.some(([id]) => id === current.color) ? '' : ' on'}" style="--sw:conic-gradient(#ff6b6b, #fcc419, #51cf66, #339af0, #cc5de8, #ff6b6b)" title="${browserEsc(hyadeOSI18n.t("desktop.browser.custom-color", 'Custom color'))}"><span class="material-symbols-outlined">colorize</span><input type="color" value="${current.color}" aria-label="${browserEsc(hyadeOSI18n.t("desktop.browser.custom-color", 'Custom color'))}"></button>`;
+  const swatches = browserSwatchesHtml(current);
   menu.innerHTML = `
     <div class="menu-label">${browserEsc(hyadeOSI18n.t("desktop.browser.spaces", 'Spaces'))}</div>
-    ${browserState.spaces.map(space => `<button type="button" role="menuitemradio" aria-checked="${space.id === current.id}" data-space="${space.id}"><span class="bsb-space-swatch" style="--sw:${space.color}"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${browserEsc(space.name)}</span><span class="material-symbols-outlined check">${space.id === current.id ? 'check' : ''}</span></button>`).join('')}
+    ${browserState.spaces.map(space => `<button type="button" role="menuitemradio" aria-checked="${space.id === current.id}" data-space="${space.id}"><span class="bsb-space-swatch" style="--sw:linear-gradient(135deg, ${space.color}, ${space.color2 || space.color})"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${browserEsc(space.name)}</span><span class="material-symbols-outlined check">${space.id === current.id ? 'check' : ''}</span></button>`).join('')}
     ${browserMenuButton('add', hyadeOSI18n.t("desktop.browser.new-space", 'New space'), 'new')}
     <hr><div class="menu-label">${browserEsc(hyadeOSI18n.t("desktop.browser.space-name", 'Space name'))}</div>
     <input class="bsb-rename" type="text" maxlength="40" value="${browserEsc(current.name)}" aria-label="${browserEsc(hyadeOSI18n.t("desktop.browser.space-name", 'Space name'))}">
-    <div class="browser-themes">${swatches}</div>
+    ${swatches}
     ${browserState.spaces.length > 1 ? browserMenuButton('delete', hyadeOSI18n.t("desktop.browser.delete-space", 'Delete space'), 'delete') : ''}`;
   menu.onclick = async event => {
     const button = event.target.closest('button');
     if (!button) return;
     if (button.dataset.space) { hideBrowserPopovers(); switchBrowserSpace(button.dataset.space); return; }
-    if (button.dataset.color) { BS.updateSpace(browserState, current.id, { color: button.dataset.color }); saveBrowserState(); renderBrowserSidebar(); menu.hidden = true; showBrowserSpaceMenu(); return; }
+    if (applyBrowserSwatch(button, current.id)) { menu.hidden = true; showBrowserSpaceMenu(); return; }
     const act = button.dataset.act;
     if (act === 'new') {
       const space = BS.addSpace(browserState, hyadeOSI18n.t("desktop.browser.new-space-name", 'Space {n}', { n: browserState.spaces.length + 1 }), BROWSER_THEMES[2 + (browserState.spaces.length % 6)][0]);
@@ -396,8 +473,7 @@ function showBrowserSpaceMenu() {
   const commit = () => { BS.updateSpace(browserState, current.id, { name: rename.value }); saveBrowserState(); renderBrowserSidebar(); };
   rename.addEventListener('change', commit);
   rename.addEventListener('keydown', event => { if (event.key === 'Enter') { commit(); hideBrowserPopovers(); } if (event.key === 'Escape') hideBrowserPopovers(); });
-  const custom = menu.querySelector('.browser-theme-custom input');
-  custom.addEventListener('input', () => { BS.updateSpace(browserState, current.id, { color: custom.value }); saveBrowserState(); renderBrowserSidebar(); });
+  wireBrowserCustomColors(menu, current.id);
   const pill = browserEl('browserSpaceBtn').getBoundingClientRect();
   placeBrowserPopover(menu, pill.left, pill.bottom + 6);
 }
@@ -472,6 +548,10 @@ function selectBrowserTab(tabId) {
   // A tab in another space (e.g. opened from the dynamic island) brings its space along.
   if (found?.space && found.space.id !== browserState.currentSpace) { browserState.currentSpace = found.space.id; saveBrowserState(); }
   browserLastActive.set(browserState.currentSpace, selected.itemId);
+  const now = Date.now();
+  const previous = getActiveBrowserTab();
+  if (previous) previous.lastActive = now; // its time in the background starts now
+  selected.lastActive = now;
   activeBrowserTabId = tabId;
   browserTabs.forEach(tab => {
     const active = tab.id === tabId;
@@ -491,6 +571,45 @@ function browserEndUrlEditing() {
   if (document.activeElement === input) input.blur();
 }
 
+// Favicons are stored as small data: URLs (fetched by Electron in the Browser's session, see
+// hyadeos:browser-favicon), so favorites and saved rows show them at once and offline. Each address is
+// fetched once per session. Outside Electron the plain address is kept.
+const browserFaviconCache = new Map(); // icon URL -> Promise<data URL | null>
+const browserOrigin = url => { try { return new URL(url).origin; } catch (e) { return ''; } };
+// Icons are saved with the Browser's data (localStorage), so they are drawn down to 32×32 PNG
+// (~1-3 KB) instead of keeping a site's full-size icon.
+function shrinkBrowserIcon(dataUrl) {
+  if (!dataUrl) return null;
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const size = 32, c = document.createElement('canvas');
+        c.width = c.height = size;
+        const scale = Math.min(size / (img.naturalWidth || size), size / (img.naturalHeight || size));
+        const w = (img.naturalWidth || size) * scale, h = (img.naturalHeight || size) * scale;
+        c.getContext('2d').drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+        resolve(c.toDataURL('image/png'));
+      } catch (e) { resolve(dataUrl.length < 8000 ? dataUrl : null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function resolveBrowserFavicon(tab, src) {
+  if (/^data:image\//i.test(src)) { tab.favicon = src; updateBrowserTab(tab); return; }
+  const fetchIcon = window.hyadeOSElectron?.browserFavicon;
+  if (!fetchIcon) { tab.favicon = src; updateBrowserTab(tab); return; }
+  if (!browserFaviconCache.has(src)) browserFaviconCache.set(src, fetchIcon(src).then(shrinkBrowserIcon).catch(() => null));
+  const pageOrigin = browserOrigin(tab.url);
+  browserFaviconCache.get(src).then(dataUrl => {
+    if (!dataUrl || browserOrigin(tab.url) !== pageOrigin || !browserTabs.includes(tab)) return;
+    tab.favicon = dataUrl;
+    updateBrowserTab(tab);
+  });
+}
+
 function attachBrowserTabEvents(tab) {
   const view = tab.view;
   const refresh = () => updateBrowserTab(tab);
@@ -499,7 +618,8 @@ function attachBrowserTabEvents(tab) {
   view.addEventListener('dom-ready', () => {
     view.executeJavaScript(WEBVIEW_MEDIA_HOOK).catch(() => {});
     tab.ready = true;
-    tintBrowserHome(tab);
+    tab.homeFed = null; // a fresh page: hand it everything again
+    feedBrowserHome(tab);
     if (tab.zoom && tab.zoom !== 1) view.setZoomFactor(tab.zoom);
     tab.progress = 70;
     refresh();
@@ -512,13 +632,18 @@ function attachBrowserTabEvents(tab) {
   });
   view.addEventListener('did-stop-loading', () => {
     tab.loading = false;
+    // No icon announced: try the site's /favicon.ico (most sites have one).
+    if (!tab.favicon && /^https?:\/\//i.test(tab.url)) {
+      try { resolveBrowserFavicon(tab, new URL('/favicon.ico', tab.url).href); } catch (e) {}
+    }
     refresh();
   });
   view.addEventListener('did-navigate', event => {
     removeMediaSession(`tab:${tab.id}`);
     recordBrowserVisit(event.url);
+    // Same site: keep its icon (it used to be wiped on every navigation, leaving the globe).
+    if (browserOrigin(event.url) !== browserOrigin(tab.url)) tab.favicon = null;
     tab.url = event.url;
-    tab.favicon = null;
     tab.progress = 45;
     refresh();
   });
@@ -534,8 +659,8 @@ function attachBrowserTabEvents(tab) {
     refresh();
   });
   view.addEventListener('page-favicon-updated', event => {
-    tab.favicon = (event.favicons || []).find(src => /^(https?|data):/i.test(src)) || null;
-    refresh();
+    const src = (event.favicons || []).find(s => /^(https?|data):/i.test(s));
+    if (src) resolveBrowserFavicon(tab, src);
   });
   view.addEventListener('did-fail-load', event => {
     // -3 is an aborted load (user stop / new navigation), not a real failure.
@@ -543,6 +668,9 @@ function attachBrowserTabEvents(tab) {
     tab.error = { url: event.validatedURL || tab.url, description: event.errorDescription || hyadeOSI18n.t("desktop.browser.load-failed", "The page could not be loaded.") };
     tab.title = hyadeOSI18n.t("desktop.browser.cant-reach", "Can't reach this page");
     refresh();
+  });
+  view.addEventListener('console-message', event => {
+    if (tab.url === BROWSER_HOME) handleBrowserHomeMessage(tab, event.message);
   });
   view.addEventListener('found-in-page', event => {
     const result = event.result || {};
@@ -580,6 +708,8 @@ function createBrowserTab(url = BROWSER_HOME, itemId = null) {
     tab.view.src = tab.url;
     updateBrowserTab(tab);
   });
+  tab.lastActive = Date.now();
+  browserSleptIds.delete(itemId);
   attachBrowserTabEvents(tab);
   browserEl('browserTabContent').append(view, errorEl);
   browserTabs.push(tab);
@@ -592,6 +722,8 @@ function createBrowserTab(url = BROWSER_HOME, itemId = null) {
 // When the window opens: show the saved rows and reopen the tab that was last in front.
 function ensureBrowserTabs() {
   applyBrowserLayout();
+  if (!browserProfile) loadBrowserProfile();
+  if (!browserState.prefs.setupDone && browserEl('browserSetup').hidden) setTimeout(showBrowserSetup, 350); // after the window has opened
   requestAnimationFrame(() => document.getElementById('popup2').classList.add('bsb-ready'));
   if (browserTabs.length > 0) return;
   if (browserSuppressNewTab) return; // a link is about to open in its own new tab
@@ -642,6 +774,7 @@ function closeBrowserTab(tabId) {
 
 // The window was closed: pages unload, the rows stay saved for next time.
 function closeBrowserTabs() {
+  browserSleptIds.clear();
   browserTabs.forEach(destroyBrowserTab);
   browserTabs = [];
   activeBrowserTabId = null;
@@ -739,6 +872,7 @@ function toggleBrowserMenu(force) {
       <button data-act="zoom-in" style="width:auto;padding:4px 10px">+</button>
     </div>
     <button data-act="extensions"><span class="material-symbols-outlined check" style="color:inherit">extension</span>${hyadeOSI18n.t("desktop.browser.extensions", "Extensions")}</button>
+    <button data-act="customize"><span class="material-symbols-outlined check" style="color:inherit">palette</span>${hyadeOSI18n.t("desktop.browser.customize", "Customize…")}</button>
     <hr><div class="menu-label">${hyadeOSI18n.t("desktop.browser.search-engine", "Search engine")}</div>
     ${Object.entries(BROWSER_ENGINES).map(([id, e]) =>
       `<button data-engine="${id}"><span class="material-symbols-outlined check">${id === engine ? 'check' : ''}</span>${e.name}</button>`).join('')}
@@ -749,6 +883,7 @@ function toggleBrowserMenu(force) {
     if (!item) return;
     if (item.dataset.engine) {
       try { localStorage.setItem('browserSearchEngine', item.dataset.engine); } catch (e) {}
+      tintBrowserHomes();
       toggleBrowserMenu(true);
       return;
     }
@@ -758,6 +893,7 @@ function toggleBrowserMenu(force) {
     if (act === 'new-tab') createBrowserTab();
     if (act === 'find') openBrowserFind();
     if (act === 'extensions') openBrowserExtPanel();
+    if (act === 'customize') toggleBrowserCustomize(true);
     if (act === 'clear-data') {
       if (!window.hyadeOSElectron?.clearBrowserData) { showNotification(hyadeOSI18n.t("desktop.app.browser", "Browser"), hyadeOSI18n.t("desktop.browser.not-available", "Not available in this mode."), '⚠️'); return; }
       try { await window.hyadeOSElectron.clearBrowserData(); showNotification(hyadeOSI18n.t("desktop.app.browser", "Browser"), hyadeOSI18n.t("desktop.browser.data-cleared", "Cookies, cache and site data cleared."), '🧹'); }
@@ -765,6 +901,257 @@ function toggleBrowserMenu(force) {
     }
   };
   menu.hidden = false;
+}
+
+// --- Customize: sidebar look and start page, saved in browserState.prefs (the state module clamps them). ---
+function applyBrowserPrefs() {
+  const popup = document.getElementById('popup2');
+  const prefs = browserState.prefs;
+  // Glass 0 = solid, 100 = see-through; 60 matches the original look.
+  popup.style.setProperty('--bs-glass-alpha', (1 - prefs.glass / 100 * 0.7).toFixed(3));
+  popup.classList.toggle('bsb-compact', prefs.compact);
+  popup.classList.toggle('bsb-right', prefs.side === 'right');
+  browserEl('browserCollapse').firstElementChild.textContent = prefs.side + '_panel_close';
+  browserEl('browserExpand').firstElementChild.textContent = prefs.side + '_panel_open';
+}
+
+function setBrowserPrefs(changes) {
+  BS.updatePrefs(browserState, changes);
+  saveBrowserState();
+  applyBrowserPrefs();
+  tintBrowserHomes();
+}
+
+// Colour swatches for a space: main colour, then an optional second one that makes a gradient.
+function browserSwatchesHtml(space) {
+  const palette = BROWSER_THEMES.filter(([id]) => id.startsWith('#')).map(([id]) => id);
+  const customLabel = browserEsc(hyadeOSI18n.t("desktop.browser.custom-color", 'Custom color'));
+  const custom = (kind, value, on) => `<button type="button" class="browser-theme browser-theme-custom${on ? ' on' : ''}" style="--sw:conic-gradient(#ff6b6b, #fcc419, #51cf66, #339af0, #cc5de8, #ff6b6b)" title="${customLabel}"><span class="material-symbols-outlined">colorize</span><input type="color" data-kind="${kind}" value="${value}" aria-label="${customLabel}"></button>`;
+  const main = palette.map(c => `<button type="button" class="browser-theme${c === space.color ? ' on' : ''}" data-color="${c}" style="--sw:${c}" title="${c}"></button>`).join('')
+    + custom('color', space.color, !palette.includes(space.color));
+  const second = `<button type="button" class="browser-theme browser-theme-none${space.color2 ? '' : ' on'}" data-color2="" style="--sw:${space.color}" title="${browserEsc(hyadeOSI18n.t("desktop.browser.gradient-none", 'No gradient'))}"><span class="material-symbols-outlined">block</span></button>`
+    + palette.filter(c => c !== space.color).map(c => `<button type="button" class="browser-theme${c === space.color2 ? ' on' : ''}" data-color2="${c}" style="--sw:linear-gradient(135deg, ${space.color}, ${c})" title="${c}"></button>`).join('')
+    + custom('color2', space.color2 || space.color, !!space.color2 && !palette.includes(space.color2));
+  return `<div class="menu-label">${browserEsc(hyadeOSI18n.t("desktop.browser.space-color", 'Color'))}</div><div class="browser-themes">${main}</div>
+    <div class="menu-label">${browserEsc(hyadeOSI18n.t("desktop.browser.space-gradient", 'Gradient'))}</div><div class="browser-themes">${second}</div>`;
+}
+
+// Handles a click on one of those swatches. True when it was one.
+function applyBrowserSwatch(button, spaceId) {
+  if (button.dataset.color) BS.updateSpace(browserState, spaceId, { color: button.dataset.color });
+  else if ('color2' in button.dataset) BS.updateSpace(browserState, spaceId, { color2: button.dataset.color2 || null });
+  else return false;
+  saveBrowserState();
+  renderBrowserSidebar();
+  return true;
+}
+
+function wireBrowserCustomColors(root, spaceId) {
+  root.querySelectorAll('.browser-theme-custom input').forEach(input => input.addEventListener('input', () => {
+    BS.updateSpace(browserState, spaceId, { [input.dataset.kind]: input.value });
+    saveBrowserState();
+    renderBrowserSidebar();
+  }));
+}
+
+function toggleBrowserCustomize(force) {
+  const panel = browserEl('browserCustomize');
+  const show = typeof force === 'boolean' ? force : panel.hidden;
+  if (!show) { panel.hidden = true; return; }
+  browserEl('browserExtPanel').hidden = true;
+  const prefs = browserState.prefs;
+  const space = BS.currentSpace(browserState);
+  const toggle = (pref, label) => `<div class="bc-row"><span>${browserEsc(label)}</span><button type="button" role="switch" aria-checked="${prefs[pref]}" aria-label="${browserEsc(label)}" class="bx-switch${prefs[pref] ? ' on' : ''}" data-pref="${pref}"></button></div>`;
+  const side = (value, label) => `<button type="button" data-side="${value}" aria-pressed="${prefs.side === value}" class="${prefs.side === value ? 'on' : ''}">${browserEsc(label)}</button>`;
+  panel.innerHTML = `
+    <div class="bx-head"><span>${hyadeOSI18n.t("desktop.browser.customize-title", "Customize")}</span><button class="browser-nav-btn" type="button" data-act="close" aria-label="${browserEsc(hyadeOSI18n.t("common.close", "Close"))}"><span class="material-symbols-outlined" style="font-size:18px;">close</span></button></div>
+    <div class="bc-scroll">
+      <div class="menu-label">${hyadeOSI18n.t("desktop.browser.customize-sidebar", "Sidebar")}</div>
+      <div class="bc-row"><span>${hyadeOSI18n.t("desktop.browser.customize-glass", "Glass")}</span><input class="bc-range" type="range" min="0" max="100" value="${prefs.glass}" aria-label="${browserEsc(hyadeOSI18n.t("desktop.browser.customize-glass", "Glass"))}"></div>
+      ${toggle('compact', hyadeOSI18n.t("desktop.browser.customize-compact", "Compact tabs"))}
+      <div class="bc-row"><span>${hyadeOSI18n.t("desktop.browser.customize-side", "Position")}</span><div class="bc-seg">${side('left', hyadeOSI18n.t("desktop.browser.customize-left", "Left"))}${side('right', hyadeOSI18n.t("desktop.browser.customize-right", "Right"))}</div></div>
+      <div class="menu-label">${browserEsc(hyadeOSI18n.t("desktop.browser.customize-space", "Theme of {name}", { name: space.name }))}</div>
+      ${browserSwatchesHtml(space)}
+      <div class="menu-label">${hyadeOSI18n.t("desktop.browser.customize-home", "New tab page")}</div>
+      ${toggle('homeClock', hyadeOSI18n.t("desktop.browser.customize-clock", "Clock and greeting"))}
+      ${toggle('homeShortcuts', hyadeOSI18n.t("desktop.browser.customize-shortcuts", "Shortcuts"))}
+      ${toggle('homeCredit', hyadeOSI18n.t("desktop.browser.customize-credit", "Photo credit"))}
+    </div>`;
+  panel.onclick = event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.act === 'close') { panel.hidden = true; return; }
+    if (button.dataset.pref) setBrowserPrefs({ [button.dataset.pref]: !prefs[button.dataset.pref] });
+    else if (button.dataset.side) setBrowserPrefs({ side: button.dataset.side });
+    else if (!applyBrowserSwatch(button, space.id)) return;
+    const scroll = panel.querySelector('.bc-scroll').scrollTop;
+    toggleBrowserCustomize(true); // redraw with the new values
+    panel.querySelector('.bc-scroll').scrollTop = scroll;
+  };
+  const range = panel.querySelector('.bc-range');
+  range.addEventListener('input', () => { BS.updatePrefs(browserState, { glass: Number(range.value) }); applyBrowserPrefs(); });
+  range.addEventListener('change', () => saveBrowserState());
+  wireBrowserCustomColors(panel, space.id);
+  panel.onkeydown = event => { if (event.key === 'Escape') { event.stopPropagation(); panel.hidden = true; } };
+  panel.hidden = false;
+}
+
+// --- Sleeping tabs: a page left in the background for 20 minutes is unloaded to free memory.
+// Its row stays (dimmed) and clicking it reloads the page where it was. Never the tab in front,
+// and never one playing sound. ---
+const BROWSER_SLEEP_MS = 20 * 60 * 1000;
+const browserSleptIds = new Set(); // item ids whose page was put to sleep
+
+function browserSleepCandidates(now = Date.now()) {
+  return browserTabs.filter(tab => {
+    if (tab.id === activeBrowserTabId || now - (tab.lastActive || now) < BROWSER_SLEEP_MS) return false;
+    if (mediaSessions.get(`tab:${tab.id}`)?.isPlaying) return false;
+    try { if (tab.ready && tab.view.isCurrentlyAudible()) return false; } catch (e) {}
+    return true;
+  });
+}
+
+function sleepBrowserTabs() {
+  const sleepy = browserSleepCandidates();
+  if (!sleepy.length) return;
+  sleepy.forEach(tab => {
+    browserTabs.splice(browserTabs.indexOf(tab), 1);
+    browserSleptIds.add(tab.itemId);
+    destroyBrowserTab(tab);
+  });
+  saveBrowserState();
+  renderBrowserSidebar();
+}
+setInterval(sleepBrowserTabs, 60 * 1000);
+
+// --- hyade account: the local account shown at the foot of the sidebar (nothing is synced). ---
+let browserProfile = null; // { name, email, activated }
+
+async function loadBrowserProfile() {
+  let name = '', email = '', activated = false;
+  try {
+    const data = await (await fetch('/api/activation', { cache: 'no-store' })).json();
+    if (data.success) ({ username: name = '', email = '', activated = false } = data);
+  } catch (e) {}
+  if (!name) {
+    try { const me = await (await fetch('/api/users/me', { cache: 'no-store' })).json(); name = me.user?.username || ''; } catch (e) {}
+  }
+  browserProfile = { name: String(name).trim(), email: String(email), activated: !!activated };
+  browserEl('browserProfileName').textContent = browserProfile.name || hyadeOSI18n.t("desktop.browser.profile-local", "hyade account");
+  browserEl('browserProfileAvatar').src = '/api/users/avatar/me?' + Date.now();
+  tintBrowserHomes();
+}
+
+function showBrowserProfileMenu() {
+  const menu = browserEl('browserProfileMenu');
+  if (!menu.hidden) { menu.hidden = true; return; }
+  hideBrowserPopovers();
+  const p = browserProfile || { name: '', email: '', activated: false };
+  const status = p.activated ? hyadeOSI18n.t("desktop.browser.profile-bound", "Bound to {email}", { email: p.email })
+    : hyadeOSI18n.t("desktop.browser.profile-unbound", "Local account, email not bound");
+  menu.innerHTML = `
+    <div class="bsb-profile-card"><img src="/api/users/avatar/me" alt="" onerror="this.onerror=null;this.src='/desktop/assets/avatar.png'">
+      <div><b>${browserEsc(p.name || hyadeOSI18n.t("desktop.browser.profile-local", "hyade account"))}</b><span>${browserEsc(status)}</span></div></div>
+    <div class="bsb-profile-note">${browserEsc(hyadeOSI18n.t("desktop.browser.profile-note", "Your tabs, favorites and spaces stay on this device."))}</div>
+    <hr>
+    ${browserMenuButton('manage_accounts', hyadeOSI18n.t("desktop.browser.profile-settings", "Account settings"), 'account')}
+    ${browserMenuButton('palette', hyadeOSI18n.t("desktop.browser.customize", "Customize…"), 'customize')}
+    ${browserMenuButton('restart_alt', hyadeOSI18n.t("desktop.browser.setup-again", "Run setup again"), 'setup')}`;
+  menu.onclick = event => {
+    const act = event.target.closest('button')?.dataset.act;
+    if (!act) return;
+    menu.hidden = true;
+    if (act === 'account') openSettingsPage('you');
+    if (act === 'customize') toggleBrowserCustomize(true);
+    if (act === 'setup') showBrowserSetup();
+  };
+  const box = browserEl('browserProfile').getBoundingClientRect();
+  placeBrowserPopover(menu, box.left, box.top - 8 - 230);
+  // Sits right above the button once its real height is known.
+  menu.style.top = Math.max(6, box.top - document.getElementById('popup2').getBoundingClientRect().top - menu.offsetHeight - 6) + 'px';
+  menu.querySelector('button')?.focus();
+}
+
+// --- First-run setup: shown the first time the Browser opens (and from the profile menu).
+// Choices are kept here and applied only on Done; Skip applies nothing and doesn't ask again. ---
+const BROWSER_STARTER_SITES = [
+  { url: 'https://www.youtube.com/', title: 'YouTube' }, { url: 'https://www.wikipedia.org/', title: 'Wikipedia' },
+  { url: 'https://github.com/', title: 'GitHub' }, { url: 'https://mail.google.com/', title: 'Gmail' },
+  { url: 'https://www.reddit.com/', title: 'Reddit' }, { url: 'https://x.com/', title: 'X' },
+  { url: 'https://open.spotify.com/', title: 'Spotify' }, { url: 'https://www.openstreetmap.org/', title: 'OpenStreetMap' },
+];
+
+function showBrowserSetup() {
+  const overlay = browserEl('browserSetup');
+  const space = BS.currentSpace(browserState);
+  const choice = { step: 0, engine: getBrowserEngineId(), sites: new Set(), color: space.color, side: browserState.prefs.side };
+  const STEPS = 4;
+  const finish = apply => {
+    if (apply) {
+      try { localStorage.setItem('browserSearchEngine', choice.engine); } catch (e) {}
+      const have = new Set(browserState.favorites.map(item => item.url));
+      BROWSER_STARTER_SITES.filter(site => choice.sites.has(site.url) && !have.has(site.url)).forEach(site => {
+        const item = BS.addToday(browserState, browserState.currentSpace, { url: site.url, title: site.title, favicon: null });
+        BS.moveItem(browserState, item.id, { section: 'favorites' });
+      });
+      BS.updateSpace(browserState, space.id, { color: choice.color });
+      BS.updatePrefs(browserState, { side: choice.side });
+    }
+    BS.updatePrefs(browserState, { setupDone: true });
+    saveBrowserState(true);
+    overlay.hidden = true;
+    applyBrowserLayout();
+    tintBrowserHomes();
+    if (apply) browserTabs.forEach(tab => { if (tab.url === BROWSER_HOME) { tab.homeFed = null; feedBrowserHome(tab); } });
+    getActiveBrowserTab()?.url === BROWSER_HOME && browserEl('browserUrl').focus();
+  };
+  const palette = BROWSER_THEMES.filter(([id]) => id.startsWith('#')).map(([id]) => id);
+  const pages = [
+    () => `<img class="bss-mark" src="/desktop/assets/icons/browser.png" alt="">
+      <h2>${browserEsc(browserProfile?.name
+        ? hyadeOSI18n.t("desktop.browser.setup-welcome-name", "Welcome, {name}", { name: browserProfile.name })
+        : hyadeOSI18n.t("desktop.browser.setup-welcome", "Welcome to the Browser"))}</h2>
+      <p>${hyadeOSI18n.t("desktop.browser.setup-intro", "Tabs live in the sidebar. Pin the ones you keep, star your favorites, and use spaces to keep work and play apart. Today's tabs can be cleared in one go.")}</p>`,
+    () => `<h2>${hyadeOSI18n.t("desktop.browser.setup-engine", "Pick a search engine")}</h2>
+      <p>${hyadeOSI18n.t("desktop.browser.setup-engine-text", "Used when what you type isn't a website. You can change it later in the ⋯ menu.")}</p>
+      <div class="bss-choices">${Object.entries(BROWSER_ENGINES).map(([id, e]) => `<button type="button" data-engine="${id}" class="${id === choice.engine ? 'on' : ''}" aria-pressed="${id === choice.engine}">${browserEsc(e.name)}</button>`).join('')}</div>`,
+    () => `<h2>${hyadeOSI18n.t("desktop.browser.setup-favorites", "Add some favorites")}</h2>
+      <p>${hyadeOSI18n.t("desktop.browser.setup-favorites-text", "They sit at the top of the sidebar in every space. Ctrl+1 to Ctrl+9 open them.")}</p>
+      <div class="bss-choices bss-sites">${BROWSER_STARTER_SITES.map(site => `<button type="button" data-site="${browserEsc(site.url)}" class="${choice.sites.has(site.url) ? 'on' : ''}" aria-pressed="${choice.sites.has(site.url)}"><span class="material-symbols-outlined">${choice.sites.has(site.url) ? 'check_circle' : 'add_circle'}</span>${browserEsc(site.title)}</button>`).join('')}</div>`,
+    () => `<h2>${hyadeOSI18n.t("desktop.browser.setup-look", "Make it yours")}</h2>
+      <p>${hyadeOSI18n.t("desktop.browser.setup-look-text", "A colour for this space and which side the sidebar sits on. Customize in the ⋯ menu has more.")}</p>
+      <div class="browser-themes bss-colors">${palette.map(c => `<button type="button" class="browser-theme${c === choice.color ? ' on' : ''}" data-color="${c}" style="--sw:${c}" title="${c}"></button>`).join('')}</div>
+      <div class="bss-choices">${['left', 'right'].map(side => `<button type="button" data-side="${side}" class="${side === choice.side ? 'on' : ''}" aria-pressed="${side === choice.side}"><span class="material-symbols-outlined">${side}_panel_open</span>${side === 'left' ? hyadeOSI18n.t("desktop.browser.customize-left", "Left") : hyadeOSI18n.t("desktop.browser.customize-right", "Right")}</button>`).join('')}</div>`,
+  ];
+  const render = () => {
+    const last = choice.step === STEPS - 1;
+    overlay.innerHTML = `<div class="bss-card" role="dialog" aria-modal="true" aria-label="${browserEsc(hyadeOSI18n.t("desktop.browser.setup-title", "Browser setup"))}">
+      <div class="bss-body">${pages[choice.step]()}</div>
+      <div class="bss-foot">
+        <div class="bss-dots">${Array.from({ length: STEPS }, (_, i) => `<span class="${i === choice.step ? 'on' : ''}"></span>`).join('')}</div>
+        <button type="button" class="bss-btn" data-act="skip">${hyadeOSI18n.t("desktop.browser.setup-skip", "Skip")}</button>
+        ${choice.step ? `<button type="button" class="bss-btn" data-act="back">${hyadeOSI18n.t("common.back", "Back")}</button>` : ''}
+        <button type="button" class="bss-btn primary" data-act="${last ? 'done' : 'next'}">${last ? hyadeOSI18n.t("desktop.browser.setup-done", "Done") : hyadeOSI18n.t("desktop.browser.setup-next", "Next")}</button>
+      </div></div>`;
+    overlay.querySelector('.primary').focus();
+  };
+  overlay.onclick = event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const { act, engine, site, color, side } = button.dataset;
+    if (act === 'skip') return finish(false);
+    if (act === 'done') return finish(true);
+    if (act === 'next') choice.step = Math.min(STEPS - 1, choice.step + 1);
+    if (act === 'back') choice.step = Math.max(0, choice.step - 1);
+    if (engine && BROWSER_ENGINES[engine]) choice.engine = engine;
+    if (site) choice.sites.has(site) ? choice.sites.delete(site) : choice.sites.add(site);
+    if (color) choice.color = color;
+    if (side) choice.side = side;
+    render();
+  };
+  overlay.onkeydown = event => { if (event.key === 'Escape') { event.stopPropagation(); finish(false); } };
+  overlay.hidden = false;
+  render();
 }
 
 // --- Address bar autofill: what you visit is remembered here and completed as you type. ---
@@ -1066,6 +1453,7 @@ function runBrowserShortcut(name) {
   });
   // Sidebar: spaces pill, peek when collapsed, resizing, closing popovers.
   browserEl('browserSpaceBtn').addEventListener('click', event => { event.stopPropagation(); browserEl('browserRowMenu').hidden = true; showBrowserSpaceMenu(); });
+  browserEl('browserProfile').addEventListener('click', event => { event.stopPropagation(); showBrowserProfileMenu(); });
   browserEl('browserClearToday').addEventListener('click', () => {
     const removed = BS.clearToday(browserState, browserState.currentSpace);
     removed.forEach(item => { const tab = browserTabForItem(item.id); if (tab) { browserTabs.splice(browserTabs.indexOf(tab), 1); destroyBrowserTab(tab); } });
@@ -1075,7 +1463,7 @@ function runBrowserShortcut(name) {
   });
   const browserPopup = document.getElementById('popup2');
   const sidebarEl = browserEl('browserSidebar');
-  const keepPeek = () => browserEl('browserUrl') === document.activeElement || !browserEl('browserSpaceMenu').hidden || !browserEl('browserRowMenu').hidden;
+  const keepPeek = () => browserEl('browserUrl') === document.activeElement || !browserEl('browserSpaceMenu').hidden || !browserEl('browserRowMenu').hidden || !browserEl('browserProfileMenu').hidden;
   browserEl('browserPeek').addEventListener('mouseenter', () => { if (browserState.collapsed) browserPopup.classList.add('bsb-peek'); });
   sidebarEl.addEventListener('mouseleave', () => { if (!keepPeek()) browserPopup.classList.remove('bsb-peek'); });
   urlInput.addEventListener('blur', () => setTimeout(() => { if (!sidebarEl.matches(':hover') && !keepPeek()) browserPopup.classList.remove('bsb-peek'); }, 0));
@@ -1084,10 +1472,12 @@ function runBrowserShortcut(name) {
     event.preventDefault();
     const handle = event.currentTarget;
     handle.setPointerCapture(event.pointerId);
-    const left = browserPopup.getBoundingClientRect().left;
+    const box = browserPopup.getBoundingClientRect();
+    const onRight = browserState.prefs.side === 'right';
     browserPopup.classList.remove('bsb-ready'); // the card follows the pointer without easing
     const move = e => {
-      browserState.sidebarWidth = Math.round(Math.min(BS.WIDTH.max, Math.max(BS.WIDTH.min, e.clientX - left)));
+      const width = onRight ? box.right - e.clientX : e.clientX - box.left;
+      browserState.sidebarWidth = Math.round(Math.min(BS.WIDTH.max, Math.max(BS.WIDTH.min, width)));
       browserPopup.style.setProperty('--bs-w', browserState.sidebarWidth + 'px');
     };
     const up = () => {
@@ -1100,11 +1490,11 @@ function runBrowserShortcut(name) {
     handle.addEventListener('pointerup', up);
   });
   document.addEventListener('mousedown', event => {
-    if (event.target.closest('#browserSpaceMenu, #browserRowMenu, #browserSpaceBtn')) return;
+    if (event.target.closest('#browserSpaceMenu, #browserRowMenu, #browserSpaceBtn, #browserProfileMenu, #browserProfile')) return;
     hideBrowserPopovers();
   });
   browserPopup.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && (!browserEl('browserSpaceMenu').hidden || !browserEl('browserRowMenu').hidden)) { event.stopPropagation(); hideBrowserPopovers(); }
+    if (event.key === 'Escape' && (!browserEl('browserSpaceMenu').hidden || !browserEl('browserRowMenu').hidden || !browserEl('browserProfileMenu').hidden)) { event.stopPropagation(); hideBrowserPopovers(); }
   });
   applyBrowserLayout();
   refreshBrowserExtensions();
@@ -1113,6 +1503,10 @@ function runBrowserShortcut(name) {
   findInput.addEventListener('keydown', event => {
     if (event.key === 'Enter') browserFind(!event.shiftKey);
     if (event.key === 'Escape') closeBrowserFind();
+  });
+  document.addEventListener('mousedown', event => {
+    const panel = browserEl('browserCustomize');
+    if (!panel.hidden && !panel.contains(event.target) && !event.target.closest('#browserMenu, #browserSpaceMenu, #browserProfileMenu')) panel.hidden = true;
   });
   document.addEventListener('mousedown', event => {
     const menu = browserEl('browserMenu');

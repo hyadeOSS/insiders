@@ -374,6 +374,7 @@ const users = createUsers({ baseDir: __dirname, getConfig: () => config, saveCon
 // system for everyone belongs to administrators. Enforced here, whatever the UI shows.
 const ADMIN_ONLY_ROUTES = [
   /^\/api\/store\/(install|uninstall|do-upgrade|publish|eula|sideload|sources)\b/,
+  /^\/api\/acode\/git\/(fetch|pull|push)\b/i, // any letter case (Express routing ignores it); they use this computer's git credentials
   /^\/api\/remote\/exec\b/, /^\/api\/terminal\//, /^\/api\/sandbox\//, /^\/api\/recovery\//,
   /^\/api\/system\/(factory-reset|reset-settings|reset-desktop|restore|backup|boot-logo|update-channel|keyring|ota-update|ota-download|install-staged-update|sota-update)\b/,
   /^\/api\/users\/(create|update|delete|reset-password)\b/,
@@ -447,12 +448,7 @@ function enforceAppPermissions(req, res, next) {
 //  - they cannot WRITE to it: every state-changing request carrying a foreign Origin
 //    is refused below (this also stops any other web page from posting here);
 //  - they cannot sneak back onto this origin: their files are not served here.
-const TRUSTED_APP_OWNERS = new Set(["hyadeoss", "mariowstech"]);
-function isThirdPartyApp(installed) {
-  if (!installed || !installed.repoUrl) return false; // built into the OS
-  const owner = String(installed.repoUrl).match(/^https:\/\/(?:raw\.githubusercontent\.com|github\.com)\/([^/]+)\//i);
-  return !owner || !TRUSTED_APP_OWNERS.has(owner[1].toLowerCase());
-}
+const { isThirdPartyApp } = require("./lib/app-trust"); // trusted owners and repos live there
 const thirdPartyAppIds = () => new Set((config.installedApps || []).filter(isThirdPartyApp).map(installed => installed.appId));
 
 const SHELL_ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, `http://${APPS_HOST}:${PORT}`]);
@@ -490,6 +486,8 @@ require("./online-services").registerOnlineServiceRoutes(app, { getConfig: () =>
 require("./lib/browser-wallpaper").registerBrowserWallpaperRoute(app);
 // curl, telnet, ping, nslookup and ifconfig for the Terminal (administrators only, see above).
 require("./lib/terminal-net").registerTerminalNetRoutes(app, { requireAuth: requireAuthJson, resolveHomeEntry });
+// Git for ACode projects: one project folder in ~/ACode at a time (see lib/acode-git.js).
+require("./lib/acode-git").registerAcodeGitRoutes(app, { requireAuth: requireAuthJson, resolveVirtualPath: (...args) => resolveVirtualPath(...args) });
 
 app.get('/api/system/health', (req, res) => {
   res.set('Cache-Control', 'no-store');

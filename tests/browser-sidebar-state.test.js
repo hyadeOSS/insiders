@@ -153,6 +153,48 @@ test("new-tab-marker-survives", () => {
   assert.equal(S.currentSpace(back).today[0].url, "hyade:newtab");
 });
 
+test("default-prefs", () => {
+  const p = S.load(null, null).prefs;
+  assert.deepEqual(p, { glass: 60, compact: false, side: "left", homeClock: true, homeShortcuts: true, homeCredit: true, setupDone: false });
+});
+
+test("old-save-gets-default-prefs", () => {
+  const raw = JSON.stringify({ version: 1, spaces: [{ id: "s", name: "Work", color: "#2f9e44", today: [{ id: "a", url: "https://a.com/" }] }], favorites: [] });
+  const state = S.load(raw, null);
+  assert.equal(state.prefs.glass, 60);
+  assert.equal(state.prefs.setupDone, false);
+  assert.equal(state.spaces[0].color2, null);
+  assert.equal(state.spaces[0].today[0].url, "https://a.com/", "nothing lost");
+});
+
+test("prefs-clamped-and-typed", () => {
+  const raw = JSON.stringify({ version: 1, spaces: [{ id: "s", name: "A", color: "#000000" }], prefs: { glass: 400, compact: "yes", side: "up", homeClock: false, setupDone: true, junk: 1 } });
+  const p = S.load(raw, null).prefs;
+  assert.equal(p.glass, 100);
+  assert.equal(p.compact, false, "only true counts");
+  assert.equal(p.side, "left");
+  assert.equal(p.homeClock, false);
+  assert.equal(p.setupDone, true);
+  assert.equal("junk" in p, false);
+  const state = S.load(null, null);
+  S.updatePrefs(state, { glass: -5, side: "right", compact: true });
+  assert.equal(state.prefs.glass, 0);
+  assert.equal(state.prefs.side, "right");
+  assert.equal(state.prefs.compact, true);
+});
+
+test("space-gradient-color2", () => {
+  const state = S.load(null, null);
+  const id = state.currentSpace;
+  S.updateSpace(state, id, { color2: "#ff00aa" });
+  assert.equal(S.currentSpace(state).color2, "#ff00aa");
+  S.updateSpace(state, id, { color2: "nope" });
+  assert.equal(S.currentSpace(state).color2, "#ff00aa", "bad colour ignored");
+  S.updateSpace(state, id, { color2: null });
+  assert.equal(S.currentSpace(state).color2, null, "null clears the gradient");
+  assert.equal(S.load(S.serialize(state), null).spaces[0].color2, null);
+});
+
 test("width-clamped", () => {
   assert.equal(S.load(JSON.stringify({ version: 1, spaces: [{ id: "s", name: "A", color: "#000000" }], sidebarWidth: 900 }), null).sidebarWidth, 360);
   assert.equal(S.load(JSON.stringify({ version: 1, spaces: [{ id: "s", name: "A", color: "#000000" }], sidebarWidth: 10 }), null).sidebarWidth, 200);

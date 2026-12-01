@@ -35,18 +35,35 @@
       id: typeof raw.id === "string" && raw.id ? raw.id : newId(),
       name: name || "Space",
       color: HEX.test(raw.color) ? raw.color : DEFAULT_COLOR,
+      color2: HEX.test(raw.color2 || "") ? raw.color2 : null, // second colour: a two-colour gradient theme
       pinned: cleanItems(raw.pinned, false),
       today: cleanItems(raw.today, false),
     };
   }
 
   function makeSpace(name, color) {
-    return { id: newId(), name, color: HEX.test(color) ? color : DEFAULT_COLOR, pinned: [], today: [] };
+    return { id: newId(), name, color: HEX.test(color) ? color : DEFAULT_COLOR, color2: null, pinned: [], today: [] };
   }
+
+  // Look and start-page preferences (Customize), and whether the first-run setup is done.
+  const PREFS_DEFAULTS = { glass: 60, compact: false, side: "left", homeClock: true, homeShortcuts: true, homeCredit: true, setupDone: false };
+  function cleanPrefs(raw) {
+    const p = raw && typeof raw === "object" ? raw : {};
+    const glass = Number(p.glass);
+    const flag = (key) => (typeof p[key] === "boolean" ? p[key] : PREFS_DEFAULTS[key]);
+    return {
+      glass: Number.isFinite(glass) ? Math.min(100, Math.max(0, Math.round(glass))) : PREFS_DEFAULTS.glass,
+      compact: p.compact === true,
+      side: p.side === "right" ? "right" : "left",
+      homeClock: flag("homeClock"), homeShortcuts: flag("homeShortcuts"), homeCredit: flag("homeCredit"),
+      setupDone: p.setupDone === true,
+    };
+  }
+  function updatePrefs(state, changes) { state.prefs = cleanPrefs({ ...state.prefs, ...changes }); }
 
   function createDefault(legacyTheme) {
     const space = makeSpace("Personal", HEX.test(legacyTheme || "") ? legacyTheme : DEFAULT_COLOR);
-    return { version: VERSION, favorites: [], spaces: [space], currentSpace: space.id, sidebarWidth: WIDTH.default, collapsed: false };
+    return { version: VERSION, favorites: [], spaces: [space], currentSpace: space.id, sidebarWidth: WIDTH.default, collapsed: false, prefs: cleanPrefs(null) };
   }
 
   // Anything unreadable falls back to a fresh browser instead of a broken window.
@@ -64,6 +81,7 @@
       currentSpace: spaces.some((s) => s.id === data.currentSpace) ? data.currentSpace : spaces[0].id,
       sidebarWidth: Number.isFinite(width) ? Math.min(WIDTH.max, Math.max(WIDTH.min, Math.round(width))) : WIDTH.default,
       collapsed: data.collapsed === true,
+      prefs: cleanPrefs(data.prefs),
     };
   }
 
@@ -93,6 +111,8 @@
     const name = text(changes.name, 40).trim();
     if (name) space.name = name;
     if (HEX.test(changes.color || "")) space.color = changes.color;
+    if (changes.color2 === null) space.color2 = null;
+    else if (HEX.test(changes.color2 || "")) space.color2 = changes.color2;
   }
 
   function addToday(state, spaceId, page) {
@@ -160,5 +180,5 @@
     return space ? space.today.splice(0) : [];
   }
 
-  return { VERSION, WIDTH, DEFAULT_COLOR, NEW_TAB, load, serialize, currentSpace, getSpace, addSpace, removeSpace, updateSpace, addToday, findItem, updateItem, removeItem, moveItem, clearToday };
+  return { VERSION, WIDTH, DEFAULT_COLOR, NEW_TAB, PREFS_DEFAULTS, cleanPrefs, updatePrefs, load, serialize, currentSpace, getSpace, addSpace, removeSpace, updateSpace, addToday, findItem, updateItem, removeItem, moveItem, clearToday };
 });

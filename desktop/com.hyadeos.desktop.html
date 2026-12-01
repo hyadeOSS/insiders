@@ -1532,6 +1532,7 @@ Questions? https://discord.gg/YDVxw6jfbH
         <div class="bsb-list" id="browserToday" role="list" aria-label="Tabs" data-i18n-aria-label="desktop.browser.tabs"></div>
         <button class="bsb-row bsb-new" id="browserNewTab" type="button" onclick="createBrowserTab()" title="New tab (Ctrl+T)" data-i18n-title="desktop.browser.new-tab-shortcut"><span class="bsb-row-icon material-symbols-outlined">add</span><span class="bsb-row-title" data-i18n="desktop.browser.new-tab">New tab</span></button>
       </div>
+      <button class="bsb-profile" id="browserProfile" type="button" aria-haspopup="menu" title="hyade account" data-i18n-title="desktop.browser.profile-local"><img id="browserProfileAvatar" alt="" src="/desktop/assets/avatar.png" onerror="this.onerror=null;this.src='/desktop/assets/avatar.png'"><span id="browserProfileName" data-i18n="desktop.browser.profile-local">hyade account</span><span class="material-symbols-outlined">unfold_more</span></button>
       <div class="bsb-resize" id="browserResize" aria-hidden="true"></div>
     </aside>
     <div class="bsb-peek-zone" id="browserPeek" aria-hidden="true"></div>
@@ -1552,9 +1553,10 @@ Questions? https://discord.gg/YDVxw6jfbH
       </div>
       <div class="browser-tab-content" id="browserTabContent">
         <div class="bsb-empty" id="browserEmpty" hidden>
-          <span class="material-symbols-outlined">tab</span>
+          <img class="bsb-empty-mark" src="/desktop/assets/icons/browser.png" alt="" draggable="false">
+          <h2 id="browserEmptyName">Personal</h2>
           <p data-i18n="desktop.browser.empty">No tab is open in this space.</p>
-          <button type="button" onclick="createBrowserTab()" data-i18n="desktop.browser.new-tab">New tab</button>
+          <button type="button" onclick="createBrowserTab()"><span data-i18n="desktop.browser.new-tab">New tab</span><kbd>Ctrl+T</kbd></button>
         </div>
         <div class="browser-findbar" id="browserFindbar" hidden>
           <input id="browserFindInput" placeholder="Find in page" data-i18n-placeholder="desktop.browser.find" spellcheck="false" />
@@ -1566,11 +1568,14 @@ Questions? https://discord.gg/YDVxw6jfbH
         <div class="browser-menu" id="browserMenu" hidden></div>
         <div class="browser-ext-popup" id="browserExtPopup" hidden></div>
         <div class="browser-ext-panel" id="browserExtPanel" hidden></div>
+        <div class="browser-ext-panel bsb-customize" id="browserCustomize" role="dialog" aria-label="Customize" data-i18n-aria-label="desktop.browser.customize-title" hidden></div>
       </div>
     </section>
     <div class="popup-glass" onclick="focusPopup(this.parentElement)"></div>
     <div class="browser-menu bsb-popover" id="browserSpaceMenu" role="menu" hidden></div>
     <div class="browser-menu bsb-popover" id="browserRowMenu" role="menu" hidden></div>
+    <div class="browser-menu bsb-popover" id="browserProfileMenu" role="menu" hidden></div>
+    <div class="bsb-setup" id="browserSetup" hidden></div>
   </div>
 
   <div id="popup3" class="popup">
